@@ -55,7 +55,7 @@ class CastBack extends Action {
       move = d.isCenterRight ? RunLeft : RunRight;
     var backDistance = 2.0;
     var d2 = ctx.dancerInBack(d);
-    if (d2!=null && !d.distanceTo(d2).isGreaterThan(4.0))
+    if (d2!=null && d.distanceTo(d2).isLessThan(4.0))
       backDistance = d.distanceTo(d2);
     final scale = (name == 'Cross Cast Back') ? 2.0 : 1.0;
     return move.scale(1.0,scale).skew(-backDistance,0.0);

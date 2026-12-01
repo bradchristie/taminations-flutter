@@ -137,10 +137,6 @@ String normalizeCall(String callname) =>
         .replaceAll('all 4 couples'.ri, 'all 8')
     //  Accept optional 'dancers' e.g. 'head dancers' == 'heads'
         .replaceAll('\\bdancers?\\b'.ri,'')
-    //  Also handle 'Lead Couples' as 'Leads'
-    //  but make sure not to clobber 'As Couples' or 'Couples Hinge'
-        .replaceAllMapped('((head|side|lead|trail|center|end).)couples'.ri,
-            (m) => m[1]!)
     //  Finally remove non-alphanums and strip spaces
         .replaceAll('\\W'.ri,'')
         .replaceAll('\\s'.ri,'');
