@@ -51,6 +51,13 @@ class SequencerModel extends fm.ChangeNotifier {
   int currentCall = -1;
   String helplink = '';
   double animateFrom = 0.0;
+  /// When true, a call added while the animation is playing, or paused part
+  /// way through, does not interrupt it: playback carries on in order through
+  /// the new calls.  Used for voice input, where calls are spoken faster
+  /// than they are danced.
+  bool queueCalls = false;
+  //  Where to pause when stepping one call at a time
+  double? _pauseAtBeat;
 
   static const formationMap = {
     'Facing Couples' : 'Facing Couples Compact',
@@ -64,6 +71,7 @@ class SequencerModel extends fm.ChangeNotifier {
     animation.addListener(() {
       _updateCurrentCall();
     });
+    animation.beater.addListener(_checkPauseAtBeat);
     Dancer.shuffleNames();
     Words.init();
   }
@@ -379,14 +387,25 @@ class SequencerModel extends fm.ChangeNotifier {
     //  once all interpretation is done
     //  Will be reset to 0 if 'reset' is part of the line
     animateFrom = animation.beats;
+    final wasRunning = animation.beater.isRunning;
+    final savedBeat = animation.beater.beat;
+    final hadCalls = calls.any((c) => c.beats > 0);
     //  If call now has multiple lines (separated by semi-colons)
     //  run each one separately
     for (var oneCall in line.split(';'))
       _interpretOneCall(oneCall);
     //  Play whatever has been added
     if (animation.beats > animateFrom) {
-      animation.goToBeat(animateFrom);
-      animation.doPlay();
+      final caughtUp = !hadCalls ||
+          (!wasRunning && savedBeat >= animateFrom - 0.01);
+      if (queueCalls && !caughtUp) {
+        //  Keep our place, recalculating the animation reset it
+        animation.beater.beat = savedBeat;
+        if (wasRunning) animation.doPlay();
+      } else {
+        animation.goToBeat(animateFrom);
+        animation.doPlay();
+      }
     }
   }
 
@@ -487,6 +506,58 @@ class SequencerModel extends fm.ChangeNotifier {
         geometryType: Geometry.fromString(Settings.geometry).geometry);
     animation.recalculate();
     _updateParts();
+  }
+
+  /// Beat at which each call ends
+  List<double> _callEnds() {
+    var b = 0.0;
+    return [for (var c in calls) b += c.beats];
+  }
+
+  /// Dance through the next call, then pause.  If a call is already being
+  /// danced, finish it and pause.
+  void playNextCall() {
+    final beat = animation.beater.beat;
+    final target = _callEnds().where((e) => e > beat + 0.05).firstOrNull;
+    if (target == null) return;
+    _pauseAtBeat = target;
+    animation.doPlay();
+  }
+
+  /// Go back to the start of the current call (or the previous one if
+  /// already at a start) and pause there.
+  void goToPreviousCall() {
+    _pauseAtBeat = null;
+    animation.doPause();
+    final beat = animation.beater.beat;
+    final starts = [0.0, ..._callEnds()];
+    animation.beater.beat = starts.where((s) => s < beat - 0.05).lastOrNull ?? 0.0;
+  }
+
+  /// Dance the whole sequence from the beginning.
+  void playFromStart() {
+    _pauseAtBeat = null;
+    animation.goToStart();
+    animation.doPlay();
+  }
+
+  void playOrContinue() {
+    _pauseAtBeat = null;
+    animation.doPlay();
+  }
+
+  void pausePlayback() {
+    _pauseAtBeat = null;
+    animation.doPause();
+  }
+
+  void _checkPauseAtBeat() {
+    final target = _pauseAtBeat;
+    if (target != null && animation.beater.beat >= target) {
+      _pauseAtBeat = null;
+      animation.doPause();
+      animation.beater.beat = target;
+    }
   }
 
   void animateAtCall(int index) {
