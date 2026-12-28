@@ -16,23 +16,34 @@ dependencies:
   auto_size_text: ^3.0.0-nullsafety
   bezier: any
   flutter_markdown_plus: ^1.0.3
+  flutter_resizable_container: ^4.0.0
   google_fonts: ^9.0.0
+  irondash_engine_context: ^0.5.5
   just_audio: ^0.10.5
   markdown: ^7.0.1
+  material_ui: ^1.11.0
   provider: ^6.0.0
   scidart: ^0.1.1
   scrollable_positioned_list: ^0.3.0
   shared_preferences: ^2.0.0
   speech_to_text: ^7.3.0
+  super_clipboard: ^0.9.1
+  super_native_extensions: ^0.9.1
   tuple: ^2.0.0
   url_launcher: ^6.1.5
   xml: ^6.3.0
-  flutter_resizable_container: ^4.0.0
   window_manager: ^0.5.0
   vector_math: any
   platform: any
-  super_clipboard: ^0.9.1
-  material_ui: ^1.11.0
+
+# These are necessary because the "latest" releases are too old
+# and are no longer compatible with the latest Flutter build process.
+# Other libraries expect to find the "latest" release instead of these
+# dev versions so they have to be specified as overrides.
+dependency_overrides:
+  irondash_engine_context: 0.6.0-dev.0
+  super_native_extensions: ^0.10.0-dev.2
+
 dev_dependencies:
   pedantic: ^1.9.0
 #  effective_dart: ^1.3.0
