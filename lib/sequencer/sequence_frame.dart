@@ -25,14 +25,15 @@ import 'package:flutter/services.dart' as fs;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart' as pp;
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
-import 'package:speech_to_text/speech_to_text.dart';
-import 'package:speech_to_text/speech_to_text_provider.dart';
 
+import '../call_index.dart';
 import '../common_flutter.dart';
 import '../pages/calls_page.dart';
 import '../pages/page.dart';
-import 'abbreviations_model.dart';
+import 'call_segmenter.dart';
 import 'sequencer_model.dart';
+import 'voice_call_matcher.dart';
+import 'voice_input.dart';
 import 'words.dart';
 
 class SequenceFrame extends fm.StatefulWidget {
@@ -141,9 +142,9 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
   final focusNode = fm.FocusNode();
   final ItemScrollController itemScrollController = ItemScrollController();
   final ItemPositionsListener itemPositionsListener = ItemPositionsListener.create();
-  late SpeechToTextProvider speechProvider;
-  var _lastError = '';
-  var _isVoiceCall = false;
+  late VoiceInput voice;
+  late VoiceCallMatcher matcher;
+  late CallSegmenter segmenter;
 
   @override
   void initState() {
@@ -152,88 +153,316 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
       later(() {
         focusNode.requestFocus();
       });
-    speechProvider = SpeechToTextProvider(SpeechToText());
+    matcher = VoiceCallMatcher([
+      ...Words.words,
+      for (var e in callIndex) e.title
+    ]);
+    segmenter = CallSegmenter([
+      ...Words.normalizedCallIndex.keys,
+      for (var e in callIndex) e.title.norm
+    ], commands: VoiceCallMatcher.commandPhrases);
+    voice = VoiceInput(
+        onSpeech: _onSpeech,
+        contextualPhrases: _contextualPhrases());
+    voice.addListener(_onVoiceChanged);
   }
 
   @override
   void dispose() {
+    voice.removeListener(_onVoiceChanged);
+    voice.dispose();
     textFieldController.dispose();
     fs.SystemChannels.textInput.invokeMethod('TextInput.hide');
     focusNode.dispose();
     super.dispose();
   }
 
-  @override
-  fm.Widget build(fm.BuildContext context) {
-    return  pp.ChangeNotifierProvider.value(
-        value: speechProvider,
-        child: pp.Consumer4<SequencerModel,
-            AbbreviationsModel,
-            SpeechToTextProvider,
-            VirtualKeyboardVisible>(
-    builder: (context, model, abbreviations, speech, virtualKeyboard, child) {
+  //  Call names to bias the recognizer towards, where supported (Apple).
+  //  Apple recommends no more than 100 phrases, so use the
+  //  lower levels plus the common designators.
+  List<String> _contextualPhrases() => [
+    'Heads', 'Sides', 'Centers', 'Ends', 'Boys', 'Girls', 'Beaus', 'Belles',
+    'Leaders', 'Trailers', 'Dosado', 'Allemande', 'Thru',
+    for (var e in callIndex)
+      if (e.level == 'b1' || e.level == 'b2' || e.level == 'ms') e.title
+  ].take(100).toList();
 
-      //  If doing voice input, show errors in the snack bar
-      //  because the error text of the EditText is not visible
-      if (_isVoiceCall && model.errorString.isNotBlank && model.errorString != _lastError) {
-        _lastError = model.errorString;
-        model.errorString = '';
-        later(() {
-          fm.ScaffoldMessenger.of(context).showSnackBar(fm.SnackBar(
-              backgroundColor: Color.RED,
-              duration: Duration(seconds: 2),
-              content: fm.Text(_lastError,
-                  style: GoogleFonts.roboto(fontSize: 20))
-          ));
-        });
-        //  After the same duration as the SnackBar reset the last error
-        //  so the user will see another messoage on repeating the same error
-        afterDelay(() { _lastError = ''; },Duration(seconds:2));
+  void _onVoiceChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (!voice.isOn)
+        pp.Provider.of<SequencerModel>(context, listen: false).queueCalls = false;
+      if (voice.error != null) {
+        _showMessage(voice.error!, Color.RED);
+        voice.error = null;
       }
-      //  Process any results from the speech recognizer
-      if (speech.hasResults) {
-        //print('Looking for ${speech.lastResult.recognizedWords}');
-        var found = false;
-        for (var i=0; i<speech.lastResult!.alternates.length; i++) {
-          //  Look through all the alternatives for one that has
-          //  all square dance words
-          var call = speech.lastResult!.alternates[i].recognizedWords.replaceAll('\\W'.r, ' ');
-          var words = call.split('\\s+'.r)
-              .map((w) => normalizeCall(w).toLowerCase());
-          if (words.every((word) => Words.words.contains(word))) {
-            //print('Found call in alternative $i: $call');
-            later( () {
-              _isVoiceCall = true;
-              _sendOneLine(model, call);
-            });
-            found = true;
+    });
+  }
+
+  void _showMessage(String message, fm.Color color) {
+    later(() {
+      if (!mounted) return;
+      fm.ScaffoldMessenger.of(context).showSnackBar(fm.SnackBar(
+          backgroundColor: color,
+          duration: Duration(seconds: 3),
+          content: fm.Text(message, style: GoogleFonts.roboto(fontSize: 20))));
+    });
+  }
+
+  Future<void> _toggleVoice() async {
+    final model = pp.Provider.of<SequencerModel>(context, listen: false);
+    if (await voice.toggle()) {
+      if (voice.isOn) textFieldController.clear();
+      //  While dictating, new calls queue up behind the one being danced
+      model.queueCalls = voice.isOn;
+      _voiceNote = '';
+      _pending = '';
+      _consumed = 0;
+      _lastSpokenCall = null;
+    } else {
+      _showMessage(TamUtils.platform() == 'web'
+          ? 'Speech recognition is not available in this browser. '
+            'Try Chrome, Edge or Safari.'
+          : 'Sorry, speech recognition not available on this device.',
+          Color.BLUE);
+    }
+  }
+
+  //  Words of the current recognition session already turned into calls
+  int _consumed = 0;
+  //  Words heard but not yet placed in a call, for display
+  String _pending = '';
+  //  The last call entered by voice in this session, to join with a
+  //  following fragment ("heads square thru" ... "four")
+  String? _lastSpokenCall;
+  String _bestError = '';
+  //  Last command heard or phrase ignored, shown while listening
+  String _voiceNote = '';
+
+  //  Called by VoiceInput with the whole transcript of the current session
+  //  each time it changes, when the speaker pauses, and when it ends.
+  //  Complete calls are entered as soon as the next call starts; the last
+  //  one waits for a pause, since it may still grow ("square thru" ->
+  //  "square thru four").  Entered calls queue up and are danced in order.
+  void _onSpeech(String sessionText, VoiceEvent event) {
+    if (!mounted) return;
+    final model = pp.Provider.of<SequencerModel>(context, listen: false);
+    final words = matcher.prepareStream(sessionText);
+    if (_consumed > words.length) _consumed = words.length;
+    //  Any pause: enter the last call too.  A long pause or the end of the
+    //  session: also report what could not be entered.
+    final ending = event != VoiceEvent.partial;
+    final giveUp = event == VoiceEvent.longPause || event == VoiceEvent.sessionEnd;
+    var changed = true;
+    while (changed) {
+      changed = false;
+      final pending = words.sublist(_consumed);
+      final seg = segmenter.segment(pending, complete: ending);
+      final followed = seg.stoppedAt < pending.length;
+      final count = (ending || followed)
+          ? seg.segments.length
+          : seg.segments.length - 1;
+      var advanced = 0;
+      for (var k = 0; k < count; k++) {
+        final s = seg.segments[k];
+        if (s.isCommand) {
+          _runCommand(model, s.text);
+          _voiceNote = s.text;
+          if (s.text == 'undo' || s.text == 'reset') _lastSpokenCall = null;
+          advanced = s.end;
+          continue;
+        }
+        if (_tryCall(model, s.text)) {
+          advanced = s.end;
+          continue;
+        }
+        //  Rejected.  Some calls take words that are not part of their
+        //  name: "promenade" + "home".  Try with the next few words.
+        int? extended;
+        for (var e = s.end + 1; e <= pending.length && e <= s.end + 3; e++) {
+          //  A designator starts the next call ("... star thru heads ...")
+          if (CallSegmenter.designators.contains(pending[e - 1])) break;
+          if (_tryCall(model, pending.sublist(s.start, e).join(' '))) {
+            extended = e;
             break;
           }
         }
-        if (!found) {
-          final message = speech.lastResult!.alternates.isNotEmpty
-              ? 'Unable to parse, best guess is ${speech.lastResult!.alternates.first.recognizedWords}.'
-              : 'Sorry, not able to recognize that.';
-          later(() {
-            fm.ScaffoldMessenger.of(context).showSnackBar(fm.SnackBar(
-                backgroundColor: Color.RED,
-                duration: Duration(seconds: 2),
-                content: fm.Text(message,
-                    style: GoogleFonts.roboto(fontSize: 20))
-            ));
-          });
+        if (extended != null) {
+          advanced = extended;
+          break;   //  split the rest again
         }
-        later((){
-          speech.stop();
-          speech.listen(
-              localeId: 'en_US',
-              partialResults: false,
-              soundLevel: true,
-              listenFor: Duration(seconds: 10),
-              pauseFor: Duration(seconds: 5)
-          );
-        });
+        //  More words may still come to complete it: wait for them
+        if (!giveUp && pending.length - s.end < 3) {
+          model.errorString = '';
+          break;
+        }
+        _callFailed(model, s.text, pending.sublist(s.start).join(' '),
+            allowJoin: !_startsNewCall(s.text));
+        advanced = s.end;
       }
+      if (advanced > 0) {
+        _consumed += advanced;
+        changed = true;
+        continue;
+      }
+      //  Words that start no call
+      if (seg.segments.isEmpty && pending.isNotEmpty) {
+        if (ending && _enterLeftover(model, pending.join(' '), giveUp)) {
+          _consumed = words.length;
+        } else if (!ending && pending.length >= 5) {
+          //  Still talking and they pile up: skip one
+          _voiceNote = 'Ignored "${pending.first}"';
+          _consumed++;
+          changed = true;
+        }
+      }
+    }
+    if (event == VoiceEvent.sessionEnd) {
+      _consumed = 0;
+      _lastSpokenCall = null;
+    }
+    setState(() {
+      _pending = event == VoiceEvent.sessionEnd
+          ? '' : words.sublist(_consumed).join(' ');
+    });
+  }
+
+  //  Enter one call; true if the sequencer accepted it
+  bool _tryCall(SequencerModel model, String text) {
+    if (_loadSpokenCalls(model, matcher.candidates(text), 1)) {
+      _lastSpokenCall = text;
+      _voiceNote = '';
+      textFieldController.clear();
+      return true;
+    }
+    return false;
+  }
+
+  //  Words that start no known call, after a pause.  Returns true if they
+  //  have been dealt with (entered, ignored or reported), false to keep
+  //  waiting for more words.
+  bool _enterLeftover(SequencerModel model, String text, bool giveUp) {
+    final command = VoiceCallMatcher.command(text);
+    if (command != null) {
+      _runCommand(model, command);
+      _voiceNote = command;
+      return true;
+    }
+    //  Mostly words that are not in any call: probably someone talking
+    //  nearby.  Note it quietly rather than reporting an error.
+    if (matcher.callLikeness(text) < 0.5) {
+      _voiceNote = 'Ignored "$text"';
+      return true;
+    }
+    //  "heads ..." starts a new call; never join it onto the previous one
+    //  (the sequencer accepts "Heads Star Thru Heads")
+    final startsNew = _startsNewCall(text);
+    if (_tryCall(model, text) || (!startsNew && _joinWithPrevious(model, text)))
+      return true;
+    if (!giveUp) {
+      model.errorString = '';
+      return false;
+    }
+    _callFailed(model, text, text, allowJoin: !startsNew);
+    return true;
+  }
+
+  //  True if [text] begins with a designator such as heads or boys,
+  //  so it is the start of a new call rather than the end of the last one
+  bool _startsNewCall(String text) =>
+      CallSegmenter.designators.contains(text.split(' ').first);
+
+  //  Maybe [text] finishes the previous call, e.g. "heads square thru",
+  //  a pause, then "four"
+  bool _joinWithPrevious(SequencerModel model, String text) {
+    final previous = _lastSpokenCall;
+    if (previous == null || model.calls.isEmpty) return false;
+    final joined = '$previous $text';
+    model.undoLastCall();
+    if (_loadSpokenCalls(model, matcher.candidates(joined), 1)) {
+      _lastSpokenCall = joined;
+      _voiceNote = '';
+      return true;
+    }
+    //  No - put the previous call back
+    _loadSpokenCalls(model, matcher.candidates(previous), 1);
+    return false;
+  }
+
+  //  Report a call that could not be entered
+  void _callFailed(SequencerModel model, String text, String heard,
+      {bool allowJoin = true}) {
+    if (allowJoin && _joinWithPrevious(model, text)) return;
+    _loadSpokenCalls(model, matcher.candidates(text), 1);   //  to get its error
+    final error = _bestError;
+    textFieldController.text = heard;
+    model.errorString = error.isNotEmpty
+        ? '$error  (heard "$heard")'
+        : 'Not recognized: "$heard"';
+    if (TamUtils.isTouchDevice)
+      _showMessage(model.errorString, Color.RED);
+  }
+
+  void _runCommand(SequencerModel model, String command) {
+    switch (command) {
+      case 'undo': model.loadOneCall('undo');
+      case 'reset': model.loadOneCall('reset');
+      case 'play': model.playOrContinue();
+      case 'pause': model.pausePlayback();
+      case 'next': model.playNextCall();
+      case 'previous': model.goToPreviousCall();
+      case 'replay': model.playFromStart();
+    }
+  }
+
+  String get _listeningHint => _pending.isNotEmpty
+      ? _pending
+      : (_voiceNote.isNotEmpty ? _voiceNote : 'Listening - say calls');
+
+  //  Try each candidate text for one spoken phrase.  If none works as a
+  //  single call, try splitting it into several calls, since callers
+  //  often say more than one call without pausing.
+  bool _loadSpokenCalls(SequencerModel model, List<String> candidates, int maxCalls) {
+    _bestError = '';
+    for (var text in candidates) {
+      if (model.loadOneCall(text))
+        return true;
+      _rememberError(model.errorString);
+    }
+    if (maxCalls < 2) return false;
+    //  Split the best candidate, longest first call first
+    final words = MatchingText.best(candidates, matcher).split(' ');
+    for (var i = words.length - 1; i >= 1; i--) {
+      final first = words.sublist(0, i).join(' ');
+      final rest = words.sublist(i).join(' ');
+      if (matcher.vocabularyScore(first) < 1.0) continue;
+      final before = model.calls.length;
+      if (model.loadOneCall(first)) {
+        final saved = _bestError;
+        if (_loadSpokenCalls(model, matcher.candidates(rest), maxCalls - 1))
+          return true;
+        _bestError = saved;
+        //  The rest did not work, so take back the first part
+        if (model.calls.length > before)
+          model.undoLastCall();
+      }
+    }
+    return false;
+  }
+
+  //  'No animation from this formation' is more useful than 'not found'
+  void _rememberError(String error) {
+    if (error.isEmpty) return;
+    if (_bestError.isEmpty || (_bestError.contains('not found') &&
+        !error.contains('not found')))
+      _bestError = error;
+  }
+
+  @override
+  fm.Widget build(fm.BuildContext context) {
+    return  pp.Consumer2<SequencerModel,
+            VirtualKeyboardVisible>(
+    builder: (context, model, virtualKeyboard, child) {
 
       return fm.Container(
         color: Color.WHITE,
@@ -253,7 +482,10 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
                     fm.FocusManager.instance.primaryFocus?.unfocus();
                   },
                   decoration: fm.InputDecoration(
-                      hintText: 'Enter calls',
+                      hintText: voice.isOn ? _listeningHint : 'Enter calls',
+                      hintStyle: voice.isOn && _pending.isNotEmpty
+                          ? fm.TextStyle(color: fm.Colors.black54, fontStyle: fm.FontStyle.italic)
+                          : null,
                       suffixIcon: fm.IconButton(
                           icon:fm.Icon(fm.Icons.clear),
                         onPressed: () => { textFieldController.clear() },
@@ -266,7 +498,6 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
                   style: fm.TextStyle(fontSize: 24),
                   //  Code to run when user presses Enter
                   onSubmitted: (value) {
-                    _isVoiceCall = false;
                     _sendOneLine(model, value);
                   },
                 ),
@@ -286,44 +517,31 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
                           focusNode.requestFocus();
                         });
                       },
-                      child: fm.Text('Tap mic or this space',
+                      child: fm.Text(
+                          voice.isOn ? _listeningHint : 'Tap mic or this space',
                           style: fm.TextStyle(fontSize: 20)),
                     ),
                   )
               ),
 
-            //  Mic icon for touch devices to do voice input
+            //  Mic icon to do voice input
             if (TamUtils.canListen)
-              fm.TextButton(onPressed: () {
-                    speechProvider.initialize().whenComplete(() {
-                      if (speechProvider.isAvailable) {
-                        setState(() {
-                          speechProvider.listen(
-                              localeId: 'en_US',
-                              partialResults: false,
-                              listenFor: Duration(seconds: 10),
-                              pauseFor: Duration(seconds: 5)
-                          );
-                        });
-                      } else {
-                        fm.ScaffoldMessenger.of(context).showSnackBar(fm.SnackBar(
-                            backgroundColor: Color.BLUE,
-                            duration: Duration(seconds: 2),
-                            content: fm.Text('Sorry, speech recognition not available on this device.',
-                                style: GoogleFonts.roboto(fontSize: 20))));
-                      }
-                    } );
-                  }, child: fm.Icon(
-                  fm.Icons.mic,
-                  color: speechProvider.isListening ? Color.RED : Color.BLACK,
-                  size: 32
-              )
+              fm.Tooltip(
+                message: voice.isOn ? 'Stop voice input' : 'Voice input - say calls',
+                child: fm.TextButton(
+                    key: fm.Key('Sequencer Mic'),
+                    onPressed: _toggleVoice,
+                    child: fm.Icon(
+                        voice.isOn ? fm.Icons.mic : fm.Icons.mic_none,
+                        color: voice.isOn ? Color.RED : Color.BLACK,
+                        size: 32
+                    )
+                ),
               )
           ]
         )
       );
     }
-        )
     );
   }
 
@@ -333,11 +551,6 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
     if (!(model.loadOneCall(value))) {
       hasError = true;
     }
-    //  Animate from the previous position
-    //if (model.animation.movingBeats > oldbeats) {
-    //  model.animation.beater.beat = oldbeats;
-    //  model.animation.doPlay();
-    //}
     //  Erase it from the the text field, unless there's an error
     //  that the user might want to fix
     if (!hasError)
@@ -351,6 +564,20 @@ class _SequencerEditLineState extends fm.State<SequencerEditLine> {
     });
   }
 
+}
+
+/// Helpers for choosing which candidate text to show or split.
+class MatchingText {
+  /// The candidate with the most recognized words, earliest first on ties.
+  static String best(List<String> candidates, VoiceCallMatcher matcher) {
+    var best = candidates.isEmpty ? '' : candidates.first;
+    var bestScore = -1.0;
+    for (var c in candidates) {
+      final s = matcher.vocabularyScore(c);
+      if (s > bestScore) { best = c; bestScore = s; }
+    }
+    return best;
+  }
 }
 
 

@@ -30,5 +30,9 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Listen for spoken square dance calls</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Recognize spoken square dance calls</string>
 </dict>
 </plist>
